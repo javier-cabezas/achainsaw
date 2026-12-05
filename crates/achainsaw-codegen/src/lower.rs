@@ -784,7 +784,7 @@ fn emit_handle_check<M: ClifModule>(
     let entry = builder.ins().iadd(base, off);
     let sig = builder.ins().load(
         types::I64,
-        MemFlagsData::trusted().with_readonly(),
+        MemFlagsData::trusted().with_readonly(true),
         entry,
         8,
     );
@@ -3161,7 +3161,7 @@ pub fn lower_function<M: ClifModule>(
                         }
                     }
                     let (entry, bad) = emit_handle_check(&mut builder, module, hc, h, want);
-                    let flags = MemFlagsData::trusted().with_readonly();
+                    let flags = MemFlagsData::trusted().with_readonly(true);
                     let fp = builder.ins().load(types::I64, flags, entry, 0);
                     let mut csig = module.make_signature();
                     for &t in &arg_types {
@@ -3222,7 +3222,7 @@ pub fn lower_function<M: ClifModule>(
                     let want = hc.entries.par_signature_id(&arg_types);
                     let done = builder.create_block();
                     let (entry, bad) = emit_handle_check(&mut builder, module, hc, h, want);
-                    let flags = MemFlagsData::trusted().with_readonly();
+                    let flags = MemFlagsData::trusted().with_readonly(true);
                     match &config.par {
                         // AOT: a serial loop of calls through the address.
                         None => {
