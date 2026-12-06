@@ -2,6 +2,7 @@ use achainsaw_ir::ast::{
     AtomicOp, BinaryOp, CastOp, Constant, Function, Index, Instruction, Terminator, UnaryOp,
     VBinOp, VCmpOp, VShiftOp, VUnaryOp, VZipOp, VectorReduceOp, MISALIGNED_FAULT,
 };
+use achainsaw_ir::cfg::{Cfg, UNDEF};
 use achainsaw_ir::types::Type;
 use achainsaw_ir::validator::vnarrow_source_lane;
 use anyhow::{anyhow, Result};
@@ -14,7 +15,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId, Module as ClifModule};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Width of the vectors Cranelift generates code for.
 pub const VECTOR_PART_BITS: u32 = 128;
@@ -784,7 +785,7 @@ fn emit_handle_check<M: ClifModule>(
     let entry = builder.ins().iadd(base, off);
     let sig = builder.ins().load(
         types::I64,
-        MemFlagsData::trusted().with_readonly(),
+        MemFlagsData::trusted().with_readonly(true),
         entry,
         8,
     );
@@ -2401,6 +2402,58 @@ pub struct SandboxConfig {
     pub mm_check_id: FuncId,
 }
 
+/// Returns the function's CFG and the set of natural loop headers whose immediate dominator
+/// lies inside a different natural loop (one whose body does not contain the header).
+///
+/// Cranelift's e-graph elaborator sets each loop's LICM hoist target to `idom(header)`. When
+/// one loop's header exits directly into a second loop's header — as produced by masked loop
+/// splitting (`__ts1_guard -> loop`) or sequential loops (`quads -> singles` in `gemv_f32`) —
+/// `idom(second_header)` is inside the first loop, so `vconst`s (hoisted one loop level up)
+/// and invariants derived from the first header get hoisted out of the second loop directly
+/// into the first loop's header. Routing non-backedge entries of such headers through a
+/// dedicated preheader block moves `idom(header)` outside the preceding loop without altering
+/// semantics or fuel accounting.
+fn headers_needing_preheader(func: &Function) -> (Cfg, HashSet<usize>) {
+    let cfg = Cfg::build(func);
+    if cfg.retreating.is_empty() {
+        return (cfg, HashSet::new());
+    }
+    let mut loop_bodies: Vec<(usize, HashSet<usize>)> = Vec::new();
+    for h in 0..func.blocks.len() {
+        if !cfg.reachable[h] {
+            continue;
+        }
+        let tails: Vec<usize> = cfg.preds[h]
+            .iter()
+            .copied()
+            .filter(|&t| cfg.reachable[t] && cfg.dominates(h, t))
+            .collect();
+        if tails.is_empty() {
+            continue;
+        }
+        let mut body = HashSet::from([h]);
+        let mut stack = tails;
+        while let Some(b) = stack.pop() {
+            if body.insert(b) {
+                stack.extend(cfg.preds[b].iter().copied().filter(|&p| cfg.reachable[p]));
+            }
+        }
+        loop_bodies.push((h, body));
+    }
+    let mut need = HashSet::new();
+    for &(h, _) in &loop_bodies {
+        let idom = cfg.idom[h];
+        if idom != UNDEF
+            && loop_bodies.iter().any(|&(other_h, ref body)| {
+                other_h != h && body.contains(&idom) && !body.contains(&h)
+            })
+        {
+            need.insert(h);
+        }
+    }
+    (cfg, need)
+}
+
 pub fn lower_function<M: ClifModule>(
     module: &mut M,
     ctx: &mut cranelift_codegen::Context,
@@ -2426,9 +2479,15 @@ pub fn lower_function<M: ClifModule>(
     let synth_entry = builder.create_block();
     builder.append_block_params_for_function_params(synth_entry);
 
-    // Create blocks for each AIR block
-    let mut clif_blocks = HashMap::new();
-    for block in &func.blocks {
+    // Create blocks for each AIR block, plus dedicated preheaders for sequential loop headers
+    // whose immediate dominator sits inside a preceding loop.
+    let (cfg, need_preheader) = headers_needing_preheader(func);
+    let mut block_index: HashMap<&str, usize> = HashMap::with_capacity(func.blocks.len());
+    let mut clif_blocks = HashMap::with_capacity(func.blocks.len());
+    let mut preheaders: HashMap<usize, ClifBlock> = HashMap::with_capacity(need_preheader.len());
+    let mut preheader_order: Vec<(usize, ClifBlock)> = Vec::with_capacity(need_preheader.len());
+    for (bi, block) in func.blocks.iter().enumerate() {
+        block_index.insert(block.label.as_str(), bi);
         let clif_block = builder.create_block();
         clif_blocks.insert(block.label.clone(), clif_block);
 
@@ -2437,7 +2496,28 @@ pub fn lower_function<M: ClifModule>(
                 builder.append_block_param(clif_block, to_clif_type(*p_ty));
             }
         }
+
+        if need_preheader.contains(&bi) {
+            let ph = builder.create_block();
+            for (_, p_ty) in &block.params {
+                for _ in 0..part_count(*p_ty) {
+                    builder.append_block_param(ph, to_clif_type(*p_ty));
+                }
+            }
+            preheaders.insert(bi, ph);
+            preheader_order.push((bi, ph));
+        }
     }
+    let resolve_target = |from_idx: usize, target: &str| -> ClifBlock {
+        if let Some(&to_idx) = block_index.get(target) {
+            if let Some(&ph) = preheaders.get(&to_idx) {
+                if !cfg.dominates(to_idx, from_idx) {
+                    return ph;
+                }
+            }
+        }
+        *clif_blocks.get(target).unwrap()
+    };
 
     // Returns zeroes once a runtime check fails; `call_typed` then reports the status.
     let fuel_trap_block =
@@ -2555,7 +2635,7 @@ pub fn lower_function<M: ClifModule>(
     let mut next_stack = stack_offsets.into_iter();
 
     // Translate each AIR block
-    for block in &func.blocks {
+    for (bi, block) in func.blocks.iter().enumerate() {
         let clif_block = *clif_blocks.get(&block.label).unwrap();
         builder.switch_to_block(clif_block);
 
@@ -3161,7 +3241,7 @@ pub fn lower_function<M: ClifModule>(
                         }
                     }
                     let (entry, bad) = emit_handle_check(&mut builder, module, hc, h, want);
-                    let flags = MemFlagsData::trusted().with_readonly();
+                    let flags = MemFlagsData::trusted().with_readonly(true);
                     let fp = builder.ins().load(types::I64, flags, entry, 0);
                     let mut csig = module.make_signature();
                     for &t in &arg_types {
@@ -3222,7 +3302,7 @@ pub fn lower_function<M: ClifModule>(
                     let want = hc.entries.par_signature_id(&arg_types);
                     let done = builder.create_block();
                     let (entry, bad) = emit_handle_check(&mut builder, module, hc, h, want);
-                    let flags = MemFlagsData::trusted().with_readonly();
+                    let flags = MemFlagsData::trusted().with_readonly(true);
                     match &config.par {
                         // AOT: a serial loop of calls through the address.
                         None => {
@@ -3798,7 +3878,7 @@ pub fn lower_function<M: ClifModule>(
         // Translate terminators
         match &block.terminator {
             Terminator::Jmp { target, args, .. } => {
-                let target_block = *clif_blocks.get(target).unwrap();
+                let target_block = resolve_target(bi, target);
                 let arg_vals: Vec<BlockArg> = flat_args(&values, args)
                     .into_iter()
                     .map(BlockArg::Value)
@@ -3827,12 +3907,12 @@ pub fn lower_function<M: ClifModule>(
                     }
                     None => scalar(&values, cond).0,
                 };
-                let then_target = *clif_blocks.get(then_block).unwrap();
+                let then_target = resolve_target(bi, then_block);
                 let then_vals: Vec<BlockArg> = flat_args(&values, then_args)
                     .into_iter()
                     .map(BlockArg::Value)
                     .collect();
-                let else_target = *clif_blocks.get(else_block).unwrap();
+                let else_target = resolve_target(bi, else_block);
                 let else_vals: Vec<BlockArg> = flat_args(&values, else_args)
                     .into_iter()
                     .map(BlockArg::Value)
@@ -3881,7 +3961,7 @@ pub fn lower_function<M: ClifModule>(
                 debug_assert_eq!(edges[0].1, default);
                 for (b, target, args) in edges {
                     builder.switch_to_block(b);
-                    let target_block = *clif_blocks.get(target).unwrap();
+                    let target_block = resolve_target(bi, target);
                     let arg_vals: Vec<BlockArg> = flat_args(&values, args)
                         .into_iter()
                         .map(BlockArg::Value)
@@ -3901,6 +3981,18 @@ pub fn lower_function<M: ClifModule>(
                 builder.ins().return_(&ret_parts);
             }
         }
+    }
+
+    for (h, ph) in preheader_order {
+        builder.switch_to_block(ph);
+        let args: Vec<BlockArg> = builder
+            .block_params(ph)
+            .iter()
+            .copied()
+            .map(BlockArg::Value)
+            .collect();
+        let target_block = *clif_blocks.get(&func.blocks[h].label).unwrap();
+        builder.ins().jump(target_block, &args);
     }
 
     if let (Some(g), Some(sb), Some(trap_block)) = (guard, config.sandbox, fuel_trap_block) {
@@ -4076,4 +4168,399 @@ pub fn lower_trampoline<M: ClifModule>(
     module.clear_context(ctx);
 
     Ok(tramp_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use achainsaw_ir::{parse_and_validate, prepare_for_codegen};
+    use cranelift_codegen::ir::Opcode;
+    use cranelift_codegen::settings::{self, Configurable};
+    use cranelift_module::{default_libcall_names, Linkage};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+
+    fn preheader_labels(src: &str, prepare: bool) -> Vec<String> {
+        let m = parse_and_validate(src).expect("valid AIR");
+        let m = if prepare {
+            prepare_for_codegen(&m)
+        } else {
+            std::borrow::Cow::Borrowed(&m)
+        };
+        let f = &m.functions[0];
+        let (_, need) = headers_needing_preheader(f);
+        let mut labels: Vec<String> = need
+            .into_iter()
+            .map(|i| f.blocks[i].label.clone())
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    #[test]
+    fn preheaders_inserted_only_for_sequential_loop_headers() {
+        // Sequential loops (`loop_a` exits directly to `loop_b`): `loop_b` needs a preheader.
+        let seq = r#"
+fn seq(n:i64)->i64
+  b0:
+    jmp loop_a(0:i64)
+  loop_a(i:i64):
+    c1 = lt i, n
+    br c1, body_a, loop_b(i)
+  body_a:
+    i2 = add i, 4:i64
+    jmp loop_a(i2)
+  loop_b(j:i64):
+    c2 = lt j, n
+    br c2, body_b, done(j)
+  body_b:
+    j2 = add j, 1:i64
+    jmp loop_b(j2)
+  done(r:i64):
+    ret r
+"#;
+        assert_eq!(preheader_labels(seq, false), vec!["loop_b"]);
+
+        // Single loop entered from entry block: no preheader needed.
+        let single = r#"
+fn single(n:i64)->i64
+  b0:
+    jmp lp(0:i64)
+  lp(i:i64):
+    c = lt i, n
+    br c, body, done(i)
+  body:
+    i2 = add i, 1:i64
+    jmp lp(i2)
+  done(r:i64):
+    ret r
+"#;
+        assert!(preheader_labels(single, false).is_empty());
+
+        // Nested loop (`outer` contains `inner`): `inner` does not get a preheader.
+        let nested = r#"
+fn nested(n:i64)->i64
+  b0:
+    jmp outer(0:i64)
+  outer(i:i64):
+    co = lt i, n
+    br co, inner(0:i64), done(i)
+  inner(j:i64):
+    ci = lt j, n
+    br ci, inner_body, outer_next
+  inner_body:
+    j2 = add j, 1:i64
+    jmp inner(j2)
+  outer_next:
+    i2 = add i, 1:i64
+    jmp outer(i2)
+  done(r:i64):
+    ret r
+"#;
+        assert!(preheader_labels(nested, false).is_empty());
+
+        // Split masked loop: `prepare_for_codegen` puts `__ts1_guard` in front of `loop`,
+        // so `loop` gets a preheader outside the fast guard loop.
+        let masked = r#"
+fn masked(a:ptr, out:ptr, n:i64)
+  b0:
+    w = vl f32
+    jmp loop(0:i64)
+  loop(i:i64):
+    more = lt i, n
+    br more, body, done
+  body:
+    rest = sub n, i
+    off = mul i, 4:i64
+    pa = add a, off
+    po = add out, off
+    v = ldm pa:vx, rest:f32
+    e = vexp v:f32
+    stm po, e, rest:f32
+    i2 = add i, w
+    jmp loop(i2)
+  done:
+    ret
+"#;
+        assert_eq!(preheader_labels(masked, true), vec!["loop"]);
+
+        // Two sequential inner loops inside an outer loop: only `inner_b` needs a preheader
+        // (sitting inside `outer` and outside `inner_a`).
+        let seq_inner = r#"
+fn seq_inner(n:i64)->i64
+  b0:
+    jmp outer(0:i64)
+  outer(o:i64):
+    co = lt o, n
+    br co, inner_a(0:i64), done(o)
+  inner_a(a:i64):
+    ca = lt a, n
+    br ca, body_a, inner_b(a)
+  body_a:
+    a2 = add a, 1:i64
+    jmp inner_a(a2)
+  inner_b(b:i64):
+    cb = lt b, n
+    br cb, body_b, outer_next
+  body_b:
+    b2 = add b, 1:i64
+    jmp inner_b(b2)
+  outer_next:
+    o2 = add o, 1:i64
+    jmp outer(o2)
+  done(r:i64):
+    ret r
+"#;
+        assert_eq!(preheader_labels(seq_inner, false), vec!["inner_b"]);
+
+        // Sequential loop entered via `switch` from `loop_a`: `loop_b` still gets a preheader.
+        let via_switch = r#"
+fn via_switch(n:i64)->i64
+  b0:
+    jmp loop_a(0:i64)
+  loop_a(i:i64):
+    switch i, loop_b(i), 0: body_a
+  body_a:
+    i2 = add i, 1:i64
+    jmp loop_a(i2)
+  loop_b(j:i64):
+    c = lt j, n
+    br c, body_b, done(j)
+  body_b:
+    j2 = add j, 1:i64
+    jmp loop_b(j2)
+  done(r:i64):
+    ret r
+"#;
+        assert_eq!(preheader_labels(via_switch, false), vec!["loop_b"]);
+
+        // Loop `loop_b` also reachable directly from `b0`: `idom(loop_b) == b0` (outside
+        // `loop_a`), so no preheader is needed.
+        let extra_entry = r#"
+fn extra_entry(flag:i64, n:i64)->i64
+  b0:
+    c0 = gt flag, 0:i64
+    br c0, loop_a(0:i64), loop_b(0:i64)
+  loop_a(i:i64):
+    c1 = lt i, n
+    br c1, body_a, loop_b(i)
+  body_a:
+    i2 = add i, 1:i64
+    jmp loop_a(i2)
+  loop_b(j:i64):
+    c2 = lt j, n
+    br c2, body_b, done(j)
+  body_b:
+    j2 = add j, 1:i64
+    jmp loop_b(j2)
+  done(r:i64):
+    ret r
+"#;
+        assert!(preheader_labels(extra_entry, false).is_empty());
+
+        // Irreducible cycle (`a` and `b` both entered from `b0`): neither dominates the other,
+        // so neither is a natural loop header and nothing panics or triggers.
+        let irreducible = r#"
+fn irreducible(flag:i64, n:i64)->i64
+  b0:
+    c0 = gt flag, 0:i64
+    br c0, a(0:i64), b(0:i64)
+  a(x:i64):
+    ca = lt x, n
+    x2 = add x, 1:i64
+    br ca, b(x2), done(x)
+  b(y:i64):
+    cb = lt y, n
+    y2 = add y, 1:i64
+    br cb, a(y2), done(y)
+  done(r:i64):
+    ret r
+"#;
+        assert!(preheader_labels(irreducible, false).is_empty());
+
+        // Unreachable predecessor into `loop_b` is harmless.
+        let with_dead = r#"
+fn with_dead(n:i64)->i64
+  b0:
+    jmp loop_a(0:i64)
+  loop_a(i:i64):
+    c1 = lt i, n
+    br c1, body_a, loop_b(i)
+  body_a:
+    i2 = add i, 1:i64
+    jmp loop_a(i2)
+  dead:
+    jmp loop_b(0:i64)
+  loop_b(j:i64):
+    c2 = lt j, n
+    br c2, body_b, done(j)
+  body_b:
+    j2 = add j, 1:i64
+    jmp loop_b(j2)
+  done(r:i64):
+    ret r
+"#;
+        assert_eq!(preheader_labels(with_dead, false), vec!["loop_b"]);
+    }
+
+    #[test]
+    fn sequential_loops_with_v256_param_and_fuel_run_correctly() {
+        // Sequential loops forwarding a multi-part `v256` parameter through a Cranelift
+        // preheader under fuel metering and sandbox checks.
+        let src = r#"
+fn sum_v256(n:i64)->f32
+  b0:
+    one = cst 1.0:f32
+    vone = splat one:v256
+    zero = cst 0.0:f32
+    vzero = splat zero:v256
+    jmp loop_a(0:i64, vzero)
+  loop_a(i:i64, acc_a:v256):
+    i2 = add i, 2:i64
+    c1 = le i2, n
+    br c1, body_a, loop_b(i, acc_a)
+  body_a:
+    a1 = vadd acc_a, vone:f32
+    a2 = vadd a1, vone:f32
+    jmp loop_a(i2, a2)
+  loop_b(j:i64, acc_b:v256):
+    c2 = lt j, n
+    br c2, body_b, done(acc_b)
+  body_b:
+    b1 = vadd acc_b, vone:f32
+    j2 = add j, 1:i64
+    jmp loop_b(j2, b1)
+  done(final_v:v256):
+    s = vsum final_v:f32
+    ret s
+"#;
+        let m = parse_and_validate(src).expect("valid AIR");
+        assert_eq!(preheader_labels(src, false), vec!["loop_b"]);
+
+        let mut jit = crate::jit::JitEngine::for_backend(Some("cranelift")).expect("cranelift JIT");
+        jit.set_fuel(Some(10_000));
+        jit.enable_sandbox(1024 * 1024).expect("sandbox");
+        jit.compile_module(&m).expect("compile");
+        // 7 iterations * 8 f32 lanes in v256 = 56.0
+        let res = unsafe { jit.call_typed("sum_v256", &[RtValue::I64(7)]) }.expect("run");
+        assert_eq!(res, Some(RtValue::F32(56.0)));
+        assert!(crate::jit::get_remaining_fuel().unwrap() < 10_000);
+    }
+
+    #[test]
+    fn split_masked_vexp_loop_does_not_hoist_vconst_into_fast_header() {
+        let src = r#"
+fn swiglu(gate:ptr, up:ptr, out:ptr, n:i64)
+  b0:
+    w = vl f32
+    one = cst 1.0:f32
+    v_one = splat one:vx
+    zf = cst 0.0:f32
+    v_zero = splat zf:vx
+    jmp loop(0:i64)
+  loop(i:i64):
+    more = lt i, n
+    br more, body, done
+  body:
+    rest = sub n, i
+    off = mul i, 4:i64
+    pg = add gate, off
+    pu = add up, off
+    po = add out, off
+    g = ldm pg:vx, rest:f32
+    u = ldm pu:vx, rest:f32
+    ng = vsub v_zero, g:f32
+    e = vexp ng:f32
+    den = vadd e, v_one:f32
+    gu = vmul g, u:f32
+    y = vdiv gu, den:f32
+    stm po, y, rest:f32
+    i2 = add i, w
+    jmp loop(i2)
+  done:
+    ret
+"#;
+        let parsed = parse_and_validate(src).expect("valid AIR");
+        let prepared = prepare_for_codegen(&parsed);
+
+        let mut flags = settings::builder();
+        flags.set("opt_level", "speed").unwrap();
+        let (isa_builder, _) = crate::cpu::target_isa_builder(None, None, None).unwrap();
+        let isa = isa_builder.finish(settings::Flags::new(flags)).unwrap();
+        let mut module = ObjectModule::new(
+            ObjectBuilder::new(isa.clone(), "preheader_test", default_libcall_names()).unwrap(),
+        );
+
+        let mut alloc_sig = module.make_signature();
+        alloc_sig.params.push(AbiParam::new(types::I64));
+        alloc_sig.returns.push(AbiParam::new(types::I64));
+        let rt_malloc_id = module
+            .declare_function("malloc", Linkage::Import, &alloc_sig)
+            .unwrap();
+        let mut free_sig = module.make_signature();
+        free_sig.params.push(AbiParam::new(types::I64));
+        let rt_free_id = module
+            .declare_function("free", Linkage::Import, &free_sig)
+            .unwrap();
+
+        let func = &prepared.functions[0];
+        let mut sig = module.make_signature();
+        for (_, t) in &func.params {
+            push_abi_params(&mut sig.params, *t);
+        }
+        let func_id = module
+            .declare_function(&func.name, Linkage::Export, &sig)
+            .unwrap();
+        let func_ids = HashMap::from([(func.name.clone(), func_id)]);
+        let func_returns = HashMap::from([(func.name.clone(), func.rets.clone())]);
+        let config = LowerConfig {
+            fuel_check: None,
+            fuel_consume_func_id: None,
+            fuel_draw_func_id: None,
+            loop_checks: Default::default(),
+            rt_malloc_id,
+            rt_free_id,
+            sandbox: None,
+            par: None,
+            fast_math: false,
+            data: HashMap::new(),
+            handles: None,
+        };
+
+        let mut ctx = module.make_context();
+        let mut bctx = FunctionBuilderContext::new();
+        lower_function(
+            &mut module,
+            &mut ctx,
+            &mut bctx,
+            func,
+            &func_ids,
+            &func_returns,
+            &config,
+        )
+        .unwrap();
+        ctx.optimize(&*isa, &mut Default::default()).unwrap();
+
+        // After Cranelift's e-graph optimization, no loop block should contain `vconst`:
+        // fast-loop constants hoist to entry (`b0`) and tail-loop constants hoist to the
+        // tail preheader (outside the fast loop).
+        let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(&ctx.func);
+        let dom = cranelift_codegen::dominator_tree::DominatorTree::with_function(&ctx.func, &cfg);
+        let mut loops = cranelift_codegen::loop_analysis::LoopAnalysis::new();
+        loops.compute(&ctx.func, &cfg, &dom);
+        for block in ctx.func.layout.blocks() {
+            if loops.loop_level(block).level() > 0 {
+                let vconsts = ctx
+                    .func
+                    .layout
+                    .block_insts(block)
+                    .filter(|&inst| ctx.func.dfg.insts[inst].opcode() == Opcode::Vconst)
+                    .count();
+                assert_eq!(
+                    vconsts, 0,
+                    "expected no vconst inside loop block {block}, found {vconsts}:\n{}",
+                    ctx.func
+                );
+            }
+        }
+    }
 }
